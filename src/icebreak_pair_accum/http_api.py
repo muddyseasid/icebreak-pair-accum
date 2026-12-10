@@ -24,6 +24,16 @@ ROUTE_SPECS: tuple[dict[str, str], ...] = (
     },
     {
         "method": "GET",
+        "path": "/api/v1/polar/ranking",
+        "summary": "Fetch the immutable tiered escort ranking persisted for a batch_key",
+    },
+    {
+        "method": "POST",
+        "path": "/api/v1/polar/ranking/preview",
+        "summary": "Preview tiered escort ranking and disposition for legs without committing",
+    },
+    {
+        "method": "GET",
         "path": "/api/v1/polar/state",
         "summary": "Inspect active epoch rule, weights, corridor reductions, and checkpoint",
     },
@@ -85,6 +95,28 @@ class PolarApiRouter:
                     flush=flush,
                 )
                 return HTTPStatus.OK, result
+            if upper_method == "GET" and path in (
+                "/api/v1/polar/ranking",
+                "/api/v1/polar/escort-ranking",
+            ):
+                batch_key = query.get("batch_key", [""])[0].strip()
+                if not batch_key:
+                    raise IntakeError("Query parameter 'batch_key' is required")
+                ranking = self._workflow.get_escort_ranking(batch_key)
+                if ranking is None:
+                    return HTTPStatus.NOT_FOUND, {
+                        "error": "escort_ranking_not_found",
+                        "detail": f"No persisted escort ranking for batch_key: {batch_key}",
+                    }
+                return HTTPStatus.OK, ranking
+            if upper_method == "POST" and path == "/api/v1/polar/ranking/preview":
+                payload = self._decode_json(body_bytes)
+                legs = payload.get("legs")
+                if legs is None:
+                    raise IntakeError("Request body must include 'legs' list")
+                batch_key = str(payload.get("batch_key", "")).strip() or None
+                ranking = self._workflow.preview_escort_ranking(legs, batch_key=batch_key)
+                return HTTPStatus.OK, ranking
             if upper_method == "POST" and path == "/api/v1/polar/rollback":
                 payload = self._decode_json(body_bytes)
                 target_epoch_id = str(payload.get("target_epoch_id", "")).strip()

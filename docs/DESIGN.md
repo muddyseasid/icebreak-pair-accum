@@ -13,7 +13,7 @@
 
 ## 2. 模块边界与 DAG 依赖图
 
-系统由 `src/icebreak_pair_accum/` 下 7 个物理独立子包与顶层编排层构成，严格遵守单向有向无环图（DAG）：
+系统由 `src/icebreak_pair_accum/` 下 8 个物理独立子包与顶层编排层构成，严格遵守单向有向无环图（DAG）：
 
 ```text
 packice_leg_intake (Level 0)           polar_epoch_store (Level 0)
@@ -22,7 +22,7 @@ packice_leg_intake (Level 0)           polar_epoch_store (Level 0)
         |                   |                      |
         v                   v                      |
 hull_escort_align     floe_drift_arbiter           |
-    (Level 1)             (Level 1)                |
+    (Level 1)             (Level 1)                 |
         |                   |                      |
         +---------+---------+                      |
                   |                                |
@@ -36,6 +36,10 @@ hull_escort_align     floe_drift_arbiter           |
                                    |
                                    v
                          convoy_order_bench (Level 4)
+
+escort_rank (read-only projection, consumes packice_leg_intake +
+             floe_drift_arbiter verdicts + active PolarEpochRule;
+             ranking snapshots persist via polar_epoch_store)
 ```
 
 顶层 `workflow.py` 串联运行期 6 个业务子包，并将 `polar_epoch_store` 中当前生效的 `PolarEpochRule` 显式下发至 `packice_leg_intake`、`hull_escort_align`、`floe_drift_arbiter` 与 `cargo_weight_step` 四个下游模块，确保规则切换或回滚在全链路同步生效。
@@ -68,6 +72,13 @@ hull_escort_align     floe_drift_arbiter           |
 - 开启 `PRAGMA journal_mode=WAL` 与 `busy_timeout`，所有写入操作包裹在 `BEGIN IMMEDIATE` 事务内。
 - 规则发布与检查点保存均执行 `expected_version` / `expected_revision` 乐观锁比对，冲突时抛出 `VersionConflictError`。
 - 批次提交以 `batch_key` 作为唯一幂等键，重复重放不重复记账；支持幂等撤回与原子回滚至历史规则版本。
+- `escort_rankings` 表以 `batch_key` 为主键不可变保存护航名次 JSON 与 `ranking_digest`；重放只读取原快照，保证“重放不得二次改榜”，文件库重启后仍可原样取回。
+
+### 3.7 改道感知护航名次投影 (`escort_rank`)
+- 名次层是 intake/arbiter 之上的**纯函数只读投影**：输入仅为规范排序后的 `FilteredLegBatch`、逐航段 `FloeWeightDecision` 与生效 `PolarEpochRule`，不读取也不修改权重、累加器或检查点，因此“其余排序与统计不变”由构造保证，五态数值 parity 不受影响。
+- 层级裁决严格复用既有阈值语义：禁航上限 `max_drift_kpa`（arbiter 对 `floe_drift_kpa > max_drift_kpa` 判 `extreme_floe_pressure` 隔离）与警戒线 `max_drift_kpa * drift_warn_ratio`（默认 0.85，arbiter 对合格航段置 `reroute_recommended`）。越限航段入 `exited` 退出船期；警戒区合格航段入 `alternative` 并整体置于 `primary` 之后降级为备选；掩码航段入 `blocked`。
+- 层内排序使用既有 `raw_rank_logit` 降序加规范键升序的全序键，浮点极端值已在 arbiter 侧保证有限；名次分配、层级计数、航道处置与中文指令均无随机数、无时钟、无外部状态，故逐条/微批/乱序/分片/重启重算得到同一 `ranking_digest`。分片路径通过 `plan_pairs` 重规范合并逐块裁决，结构签名与全量投影一致（块内走廊 softmax `group_weight` 属辅助统计，不进入名次摘要）。
+- `EscortDisposition` 以数据驱动方式在“主榜护航 / 受控绕航保供（提示冰困风险与护航预案）/ 越限航道封航（提示极昼补给延误并启动应急）”之间给出明确处置，避免系统把临界航道排在主榜前列而迫使船队硬闯或整线封航。
 
 ## 4. Phase-2 演进预留
 

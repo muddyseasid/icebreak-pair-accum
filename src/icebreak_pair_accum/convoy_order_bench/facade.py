@@ -11,6 +11,7 @@ from typing import Any, Sequence
 from icebreak_pair_accum.cargo_weight_step.facade import CargoWeightStepper, config_from_rule
 from icebreak_pair_accum.convoy_rank_merge.facade import ConvoyRankMerger
 from icebreak_pair_accum.convoy_rank_merge.schemas import ShardAccumulator
+from icebreak_pair_accum.escort_rank import EscortRankPlanner
 from icebreak_pair_accum.floe_drift_arbiter.facade import FloeDriftArbiter
 from icebreak_pair_accum.floe_drift_arbiter.schemas import ArbiterConfig
 from icebreak_pair_accum.hull_escort_align.facade import HullEscortAligner
@@ -25,6 +26,73 @@ from .schemas import BenchReport, FaultReplayReport, ParityCheckResult
 
 CORRIDORS = ("ross_east", "prydz_bay", "weddell_arc", "amundsen_pass")
 VESSELS = ("XUELONG-2", "POLARSTERN", "NORDEN-7", "AURORA-4", "SIRIUS-9")
+
+
+def build_ranking_scenario(
+    scenario: str = "mixed",
+    rule: PolarEpochRule = DEFAULT_INITIAL_RULE,
+) -> tuple[LegCandidate, ...]:
+    """Crafted deterministic legs exercising every escort-ranking tier.
+
+    ``mixed`` contains a highest-score warning-zone leg that a naive score
+    ranking would put first (the reported failure), a ban-limit leg that must
+    exit, masked legs, and a future observation.  ``detour`` has only
+    warning-zone alternatives; ``closure`` has only over-ban legs; ``clear`` is
+    a normal all-primary batch.
+    """
+    ban = float(rule.max_drift_kpa)
+    warn = ban * 0.85
+    ts = rule.watermark_ts - 600
+
+    def _leg(
+        seq: int, vessel: str, corridor: str, drift: float, logit: float,
+        *, voyage: str = "RANK-SCENARIO", tonnage: float = 1800.0,
+        ice_locked: bool = False, observed_ts: int = ts, priority: float = 0.82,
+    ) -> LegCandidate:
+        return LegCandidate(
+            voyage_id=voyage, leg_seq=seq, vessel_id=vessel, corridor=corridor,
+            observed_ts=observed_ts,
+            ice_resistance_kpa=rule.baseline_resistance_kpa + 5.0,
+            hull_class_score=7.2, available_tonnage=tonnage,
+            floe_drift_kpa=drift, raw_rank_logit=logit,
+            target_priority=priority, ice_locked=ice_locked,
+        )
+
+    if scenario == "clear":
+        return (
+            _leg(1, "XUELONG-2", "ross_east", 120.0, 4.2),
+            _leg(2, "POLARSTERN", "prydz_bay", 90.0, 2.1),
+            _leg(3, "NORDEN-7", "weddell_arc", 210.0, -0.8),
+        )
+    if scenario == "detour":
+        return (
+            _leg(1, "XUELONG-2", "ross_east", warn, 3.0),
+            _leg(2, "POLARSTERN", "prydz_bay", ban - 20.0, 5.0),
+            _leg(3, "NORDEN-7", "weddell_arc", warn + 8.0, 1.2),
+        )
+    if scenario == "closure":
+        return (
+            _leg(1, "XUELONG-2", "ross_east", ban + 10.0, 4.0),
+            _leg(2, "POLARSTERN", "prydz_bay", ban + 80.0, 8.0),
+            _leg(3, "NORDEN-7", "weddell_arc", ban + 200.0, -2.0),
+        )
+    if scenario != "mixed":
+        raise ValueError(f"Unknown ranking scenario: {scenario!r}")
+
+    return (
+        _leg(1, "XUELONG-2", "ross_east", 120.0, 2.0),
+        _leg(2, "POLARSTERN", "prydz_bay", 90.0, 9.5),
+        # Highest raw score overall, but inside the warning zone: the naive
+        # board ranks this critical corridor first; the fixed board demotes it.
+        _leg(3, "NORDEN-7", "ross_east", warn + 23.0, 12.0),
+        _leg(4, "AURORA-4", "weddell_arc", warn + 3.0, 1.0),
+        # Crosses the ban upper limit: must exit the schedule.
+        _leg(5, "SIRIUS-9", "amundsen_pass", ban + 40.0, 11.0),
+        _leg(6, "XUELONG-2", "prydz_bay", 200.0, -3.0),
+        _leg(7, "POLARSTERN", "weddell_arc", 150.0, 0.5, ice_locked=True),
+        _leg(8, "NORDEN-7", "ross_east", 130.0, 0.9, tonnage=0.0),
+        _leg(9, "SIRIUS-9", "amundsen_pass", 100.0, 0.2, observed_ts=rule.watermark_ts + 120),
+    )
 
 
 class ConvoyOrderBench:
@@ -86,26 +154,36 @@ class ConvoyOrderBench:
         shard = self._merger.reduce_contributions(rule.epoch_id, contribs)
         return shard, contribs, drift.quarantined_count, batch.summary.future_leaked_count
 
+    def _build_mode_chunks(
+        self,
+        legs: Sequence[LegCandidate],
+        mode: str,
+        micro_size: int = 3,
+        shard_count: int = 4,
+        seed: int = 42,
+    ) -> list[Sequence[LegCandidate]]:
+        """Partition one batch into the five canonical execution layouts."""
+        if mode == "full":
+            return [legs]
+        if mode == "single":
+            return [(leg,) for leg in legs]
+        if mode == "micro":
+            return [legs[i : i + micro_size] for i in range(0, len(legs), micro_size)]
+        if mode == "shuffled":
+            shuffled = list(legs)
+            random.Random(seed + 17).shuffle(shuffled)
+            return [shuffled[i : i + micro_size] for i in range(0, len(shuffled), micro_size)]
+        if mode == "sharded":
+            return list(self._intake.split_into_shards(legs, shard_count))
+        raise ValueError(f"Unsupported parity mode: {mode}")
+
     def _run_mode(
         self, legs: Sequence[LegCandidate], rule: PolarEpochRule, mode: str,
         micro_size: int = 3, shard_count: int = 4, seed: int = 42,
     ) -> tuple[tuple[float, float, float, float], dict[str, dict[str, Any]], int, int, int]:
         stepper = CargoWeightStepper(config_from_rule(rule))
         ref_weights = stepper.weights
-        if mode == "full":
-            chunks: list[Sequence[LegCandidate]] = [legs]
-        elif mode == "single":
-            chunks = [(leg,) for leg in legs]
-        elif mode == "micro":
-            chunks = [legs[i : i + micro_size] for i in range(0, len(legs), micro_size)]
-        elif mode == "shuffled":
-            shuffled = list(legs)
-            random.Random(seed + 17).shuffle(shuffled)
-            chunks = [shuffled[i : i + micro_size] for i in range(0, len(shuffled), micro_size)]
-        elif mode == "sharded":
-            chunks = list(self._intake.split_into_shards(legs, shard_count))
-        else:
-            raise ValueError(f"Unsupported parity mode: {mode}")
+        chunks = self._build_mode_chunks(legs, mode, micro_size=micro_size, shard_count=shard_count, seed=seed)
 
         shards: list[ShardAccumulator] = []
         total_q, total_f = 0, 0
@@ -171,6 +249,102 @@ class ConvoyOrderBench:
             active_legs=active_cnt, quarantined_legs=q_cnt, future_leaked_legs=f_cnt, details=mode_deltas,
         )
 
+    @staticmethod
+    def _ranking_board_signature(ranking: Any) -> tuple[Any, ...]:
+        """Structural board fingerprint ignoring auxiliary softmax weights."""
+        return tuple(
+            (
+                entry.tier,
+                entry.rank,
+                entry.tier_rank,
+                entry.canonical_key,
+                entry.reason_code,
+            )
+            for entry in ranking.entries
+        )
+
+    def verify_ranking_mode_parity(
+        self,
+        legs: Sequence[LegCandidate],
+        rule: PolarEpochRule = DEFAULT_INITIAL_RULE,
+        seed: int = 42,
+    ) -> dict[str, Any]:
+        """Verify the escort ranking board is identical across all 5 modes.
+
+        Two equivalent execution paths are checked:
+
+        1. Each mode's chunk layout is reassembled and projected through the
+           full canonical planner (input order/shard layout invariance).
+        2. Non-full modes are arbitrated per chunk and their verdicts merged via
+           the pure planner (streaming/sharded reduction invariance of the
+           tiered board; chunk-local corridor softmax weights are auxiliary and
+           intentionally not part of the rank board).
+        """
+        planner = EscortRankPlanner()
+        full_ranking = planner.plan_candidates(legs, rule, batch_key="ranking-parity-full")
+        full_signature = self._ranking_board_signature(full_ranking)
+        mode_digests: dict[str, str] = {"full": full_ranking.ranking_digest}
+        signatures: dict[str, tuple[Any, ...]] = {"full": full_signature}
+        pair_merge_passed = True
+
+        for mode in ("single", "micro", "shuffled", "sharded"):
+            chunks = self._build_mode_chunks(legs, mode, seed=seed)
+
+            # Path 1: reassemble the layout and run the whole canonical projection.
+            reassembled = tuple(leg for chunk in chunks for leg in chunk)
+            layout_ranking = planner.plan_candidates(
+                reassembled, rule, batch_key=f"ranking-parity-layout-{mode}"
+            )
+            mode_digests[mode] = layout_ranking.ranking_digest
+            signatures[mode] = self._ranking_board_signature(layout_ranking)
+
+            # Path 2: per-chunk intake/arbitration then merge verdicts.
+            pairs: list[tuple[Any, Any]] = []
+            future_total = 0
+            for chunk in chunks:
+                batch = self._intake.filter_and_order(
+                    chunk, IntakePolicy(rule.epoch_id, rule.watermark_ts)
+                )
+                future_total += batch.summary.future_leaked_count
+                report = self._arbiter.arbitrate_batch(
+                    batch, ArbiterConfig(rule.epoch_id, rule.max_drift_kpa, rule.temperature)
+                )
+                pairs.extend(zip(batch.legs, report.decisions))
+            merged = planner.plan_pairs(
+                pairs,
+                rule,
+                batch_key=f"ranking-parity-merge-{mode}",
+                total_received=len(legs),
+                future_leaked_count=future_total,
+            )
+            if self._ranking_board_signature(merged) != full_signature:
+                pair_merge_passed = False
+
+        layout_passed = len(set(mode_digests.values())) == 1 and all(
+            sig == full_signature for sig in signatures.values()
+        )
+        all_passed = bool(layout_passed and pair_merge_passed)
+        return {
+            "all_passed": all_passed,
+            "layout_parity_passed": layout_passed,
+            "chunk_merge_parity_passed": bool(pair_merge_passed),
+            "ranking_digest": full_ranking.ranking_digest,
+            "mode_digests": mode_digests,
+            "rank_order_full": [list(entry.canonical_key) for entry in full_ranking.ranks],
+            "counts": full_ranking.counts,
+            "disposition_mode": full_ranking.disposition.mode,
+        }
+
+    def run_rank_scenario(
+        self,
+        scenario: str = "mixed",
+        rule: PolarEpochRule = DEFAULT_INITIAL_RULE,
+    ) -> dict[str, Any]:
+        """Build a crafted ranking scenario and return its full ranking dict."""
+        legs = build_ranking_scenario(scenario, rule=rule)
+        ranking = EscortRankPlanner().plan_candidates(legs, rule, batch_key=f"rank-scenario-{scenario}")
+        return ranking.to_dict()
+
     def run_memory_throughput_bench(
         self, items: int = 400, batches: int = 4, seed: int = 42,
         rule: PolarEpochRule = DEFAULT_INITIAL_RULE,
@@ -215,6 +389,7 @@ class ConvoyOrderBench:
             rule_v1 = store.get_active_epoch()
             legs = self.generate_synthetic_legs(28, seed=seed, rule=rule_v1)
             parity = self.verify_five_mode_parity(legs, rule=rule_v1, seed=seed)
+            ranking_parity = self.verify_ranking_mode_parity(legs, rule=rule_v1, seed=seed)
 
             rule_v2 = PolarEpochRule(
                 epoch_id="polar-ep-002", version=2, watermark_ts=rule_v1.watermark_ts + 1800,
@@ -258,11 +433,18 @@ class ConvoyOrderBench:
             )
             cleared = switch_summary.cleared_pending_samples
             return FaultReplayReport(
-                all_passed=parity.all_passed and optimistic_lock_caught and idempotent_ok and retraction_delta <= 1e-12 and cleared > 0,
+                all_passed=parity.all_passed
+                and ranking_parity["all_passed"]
+                and optimistic_lock_caught and idempotent_ok
+                and retraction_delta <= 1e-12 and cleared > 0,
                 parity_passed=parity.all_passed, optimistic_lock_caught=optimistic_lock_caught,
                 idempotent_replay_verified=idempotent_ok, retraction_exact_delta=retraction_delta,
                 rollback_cleared_pending=cleared,
-                details={"parity": parity.to_dict(), "switch_summary": switch_summary.to_dict()},
+                details={
+                    "parity": parity.to_dict(),
+                    "ranking_parity": ranking_parity,
+                    "switch_summary": switch_summary.to_dict(),
+                },
             )
         finally:
             store.close()

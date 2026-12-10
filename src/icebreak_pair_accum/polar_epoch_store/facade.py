@@ -52,6 +52,10 @@ CREATE TABLE IF NOT EXISTS escort_checkpoints (
     weights_json TEXT NOT NULL, corridor_stats_json TEXT NOT NULL, corridor_digest TEXT NOT NULL,
     checkpoint_digest TEXT NOT NULL, created_ts INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS escort_rankings (
+    batch_key TEXT PRIMARY KEY, epoch_id TEXT NOT NULL, ranking_digest TEXT NOT NULL,
+    ranking_json TEXT NOT NULL, created_ts INTEGER NOT NULL
+);
 """
 
 _INSERT_EPOCH_SQL = (
@@ -244,6 +248,51 @@ class PolarEpochStore:
                     (epoch_id,),
                 ).fetchone()
             return None if row is None else self._row_to_checkpoint(row)
+
+    def record_escort_ranking(
+        self,
+        batch_key: str,
+        epoch_id: str,
+        ranking: dict[str, Any],
+        ranking_digest: str,
+    ) -> tuple[dict[str, Any], bool]:
+        """Persist the immutable escort ranking board for a batch.
+
+        The board is written once per ``batch_key``; a replay returns the stored
+        snapshot instead of rebuilding it, so replay can never modify the board
+        a second time.  Returns ``(ranking_dict, created)``.
+        """
+        if not batch_key.strip():
+            raise StoreError("batch_key must be non-empty")
+        ranking_json = json.dumps(ranking, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        with self._immediate_tx() as cur:
+            existing = cur.execute(
+                "SELECT ranking_json FROM escort_rankings WHERE batch_key = ?;", (batch_key,)
+            ).fetchone()
+            if existing is not None:
+                return json.loads(existing["ranking_json"]), False
+            cur.execute(
+                "INSERT INTO escort_rankings (batch_key, epoch_id, ranking_digest, ranking_json, created_ts)"
+                " VALUES (?, ?, ?, ?, ?);",
+                (batch_key, epoch_id, ranking_digest, ranking_json, int(time.time())),
+            )
+            return dict(ranking), True
+
+    def get_escort_ranking(self, batch_key: str) -> dict[str, Any] | None:
+        """Return the persisted ranking snapshot for a batch, or ``None``."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT ranking_json FROM escort_rankings WHERE batch_key = ?;", (batch_key,)
+            ).fetchone()
+            return None if row is None else json.loads(row["ranking_json"])
+
+    def get_latest_escort_ranking(self) -> dict[str, Any] | None:
+        """Return the most recently persisted ranking snapshot across batches."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT ranking_json FROM escort_rankings ORDER BY created_ts DESC, rowid DESC LIMIT 1;"
+            ).fetchone()
+            return None if row is None else json.loads(row["ranking_json"])
 
     def snapshot(self, commit_limit: int = 25) -> StoreSnapshot:
         """Return bounded audit snapshot without materializing unbounded history."""

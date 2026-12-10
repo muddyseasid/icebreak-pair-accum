@@ -8,6 +8,7 @@ from typing import Any, Sequence
 
 from .cargo_weight_step import CargoWeightStepper, config_from_rule
 from .convoy_rank_merge import ConvoyRankMerger, LegContribution, ShardAccumulator
+from .escort_rank import EscortRankPlanner
 from .floe_drift_arbiter import ArbiterConfig, FloeDriftArbiter
 from .hull_escort_align import HullEscortAligner, HullNormConfig
 from .packice_leg_intake import IntakeError, IntakePolicy, LegCandidate, LegIntakeFacade
@@ -28,6 +29,7 @@ class PolarConvoyWorkflow:
         self._intake = LegIntakeFacade()
         self._aligner = HullEscortAligner()
         self._arbiter = FloeDriftArbiter()
+        self._rank_planner = EscortRankPlanner()
         self._merger = ConvoyRankMerger(self._arbiter)
         active_rule = self._store.get_active_epoch()
         self._stepper = CargoWeightStepper(config_from_rule(active_rule))
@@ -78,6 +80,12 @@ class PolarConvoyWorkflow:
             filtered = self._intake.filter_and_order(candidates, IntakePolicy(rule.epoch_id, rule.watermark_ts))
             alignment = self._aligner.align_batch(filtered, HullNormConfig(rule.epoch_id, rule.baseline_resistance_kpa))
             drift = self._arbiter.arbitrate_batch(filtered, ArbiterConfig(rule.epoch_id, rule.max_drift_kpa, rule.temperature))
+            # Pure read-only projection: reroute verdicts become tiered escort
+            # ranks (ban-limit legs exit, warning-zone legs become alternatives).
+            ranking = self._rank_planner.plan(
+                filtered, drift, rule=rule, batch_key=batch_key,
+            )
+            ranking_dict = ranking.to_dict()
 
             commit_rec, already_applied = self._store.record_convoy_commit(
                 batch_key=batch_key, epoch_id=rule.epoch_id, active_digest=filtered.active_digest,
@@ -86,12 +94,30 @@ class PolarConvoyWorkflow:
             )
             if already_applied:
                 latest_ckpt = self._store.get_latest_checkpoint(rule.epoch_id)
+                # Replay must return the original board unchanged: prefer the
+                # immutable persisted snapshot and never rebuild/rewrite it.
+                stored_ranking = self._store.get_escort_ranking(batch_key)
+                if stored_ranking is None:
+                    self._store.record_escort_ranking(
+                        batch_key, rule.epoch_id, ranking_dict, ranking.ranking_digest
+                    )
+                    replay_ranking = ranking_dict
+                else:
+                    replay_ranking = stored_ranking
                 return {
                     "batch_key": batch_key, "epoch_id": rule.epoch_id, "idempotent_replay": True,
                     "commit": commit_rec.to_dict(), "stepper_state": self._stepper.state().to_dict(),
                     "corridor_stats": self._accumulator.to_stats_dict(),
                     "checkpoint": latest_ckpt.to_dict() if latest_ckpt else None,
+                    "escort_ranking": replay_ranking,
+                    "escort_rank": replay_ranking,
+                    "ranking": replay_ranking,
+                    "disposition": replay_ranking.get("disposition"),
                 }
+
+            self._store.record_escort_ranking(
+                batch_key, rule.epoch_id, ranking_dict, ranking.ranking_digest
+            )
 
             contribs = self._merger.build_contributions(alignment, drift, self._stepper.weights, rule.baseline_resistance_kpa)
             shard = self._merger.reduce_contributions(rule.epoch_id, contribs)
@@ -110,7 +136,38 @@ class PolarConvoyWorkflow:
                 "drift": drift.to_dict(), "step": step_payload,
                 "stepper_state": self._stepper.state().to_dict(),
                 "corridor_stats": self._accumulator.to_stats_dict(), "checkpoint": checkpoint.to_dict(),
+                "escort_ranking": ranking_dict,
+                "escort_rank": ranking_dict,
+                "ranking": ranking_dict,
+                "disposition": ranking_dict["disposition"],
             }
+
+    def preview_escort_ranking(
+        self, raw_legs: Sequence[LegCandidate | dict[str, Any]],
+        *, batch_key: str | None = None,
+    ) -> dict[str, Any]:
+        """Compute the tiered ranking for legs without committing any state."""
+        candidates = self._coerce_candidates(raw_legs)
+        with self._lock:
+            rule = self._store.get_active_epoch()
+            ranking = self._rank_planner.plan_candidates(candidates, rule, batch_key=batch_key)
+            return ranking.to_dict()
+
+    def get_escort_ranking(self, batch_key: str) -> dict[str, Any] | None:
+        """Fetch the immutable ranking snapshot persisted for a committed batch."""
+        with self._lock:
+            return self._store.get_escort_ranking(batch_key)
+
+    def get_ranking(self, batch_key: str) -> dict[str, Any] | None:
+        """Alias for :meth:`get_escort_ranking`."""
+        return self.get_escort_ranking(batch_key)
+
+    def build_escort_ranking(
+        self, raw_legs: Sequence[LegCandidate | dict[str, Any]],
+        *, batch_key: str | None = None,
+    ) -> dict[str, Any]:
+        """Alias for :meth:`preview_escort_ranking` (stateless ranking projection)."""
+        return self.preview_escort_ranking(raw_legs, batch_key=batch_key)
 
     def retract_batch(self, batch_key: str, reason: str = "late_shard_retraction") -> dict[str, Any]:
         """Idempotently retract a late convoy shard and restore corridor accumulator state."""
@@ -169,6 +226,7 @@ class PolarConvoyWorkflow:
                 "active_epoch": active.to_dict(), "stepper_state": self._stepper.state().to_dict(),
                 "corridor_stats": self._accumulator.to_stats_dict(),
                 "latest_checkpoint": latest.to_dict() if latest else None,
+                "latest_escort_ranking": self._store.get_latest_escort_ranking(),
             }
 
     def get_audit(self, limit: int = 25) -> dict[str, Any]:
